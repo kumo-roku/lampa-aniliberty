@@ -1,5 +1,5 @@
 /*!
- * AniLiberty для Lampa v2.3
+ * AniLiberty для Lampa v3
  * Офіційне AniLiberty API v1, без BWA/Lampac/проксі.
  * Власний екран у стилі BWA: фільтри (сезон/реліз, якість, порядок),
  * картки серій з превʼю, тривалістю і прогресом перегляду.
@@ -11,7 +11,7 @@
     if (window.aniliberty_plugin_ready) return;
     window.aniliberty_plugin_ready = true;
 
-    var VERSION = '2.3.0';
+    var VERSION = '3.0.0';
     var NAME = 'AniLiberty';
     var MIRRORS = ['https://anilibria.top', 'https://aniliberty.top'];
 
@@ -198,6 +198,74 @@
 
     function listOf(d) { return Array.isArray(d) ? d : (d && d.data) || []; }
 
+    /* ---------- памʼять: який реліз відповідає картці Lampa ---------- */
+
+    function mapKey(movie) {
+        if (!movie || !movie.id || /^aniliberty_/.test(String(movie.id))) return '';
+        return ((movie.name || movie.first_air_date || movie.number_of_seasons) ? 'tv' : 'movie') + '_' + movie.id;
+    }
+    function getMap() { var m = sget('aniliberty_map', {}); return (m && typeof m === 'object') ? m : {}; }
+    function setMap(key, alias) { if (!key || !alias) return; var m = getMap(); m[key] = alias; sset('aniliberty_map', m); }
+    function delMap(key) { var m = getMap(); if (m[key]) { delete m[key]; sset('aniliberty_map', m); } }
+
+    /* ---------- «Мої тайтли»: що дивлюсь і скільки серій уже бачив ---------- */
+
+    function getTracked() { var t = sget('aniliberty_tracked', {}); return (t && typeof t === 'object') ? t : {}; }
+    function saveTracked(t) { sset('aniliberty_tracked', t); }
+    function trackRelease(r, count, host) {
+        if (!r || !r.id) return;
+        var t = getTracked();
+        t[r.id] = {
+            id: r.id, alias: r.alias, title: relTitle(r), poster: imgOf(r.poster, host),
+            year: r.year, seen: count, ts: Date.now()
+        };
+        // не більше 60 тайтлів
+        var ids = Object.keys(t).sort(function (a, b) { return t[b].ts - t[a].ts; });
+        for (var i = 60; i < ids.length; i++) delete t[ids[i]];
+        saveTracked(t);
+    }
+    function updateSeen(r, count) {
+        var t = getTracked();
+        if (t[r.id]) { t[r.id].seen = Math.max(t[r.id].seen || 0, count); saveTracked(t); }
+    }
+    // Скільки серій зараз вийшло (за розкладом)
+    function availableFromSchedule(item) {
+        var p = item.published_release_episode;
+        if (p && p.ordinal) return p.ordinal;
+        if (item.next_release_episode_number) return item.next_release_episode_number - 1;
+        return 0;
+    }
+    // Повертає {releaseId: кількість нових серій}
+    function computeNew(week) {
+        var t = getTracked(), out = {};
+        for (var i = 0; i < week.length; i++) {
+            var it = week[i], r = it.release;
+            if (!r || !t[r.id]) continue;
+            var diff = availableFromSchedule(it) - (t[r.id].seen || 0);
+            if (diff > 0) out[r.id] = diff;
+        }
+        return out;
+    }
+
+    /* ---------- пропуск опенінгу/ендінгу (вбудовані сегменти Lampa) ---------- */
+
+    function epSegments(ep) {
+        if (sget('aniliberty_skip', 'on') === 'off') return null;
+        var skip = [];
+        var add = function (seg) {
+            if (seg && seg.start !== null && seg.start !== undefined && seg.stop > seg.start) skip.push({ start: seg.start, end: seg.stop });
+        };
+        add(ep.opening); add(ep.ending);
+        if (!skip.length) return null;
+        var seg = { skip: skip };
+        if (ep.duration) seg.duration_ms = ep.duration * 1000;
+        return seg;
+    }
+
+    function hasSkip(ep) {
+        return !!((ep.opening && ep.opening.start !== null && ep.opening.stop) || (ep.ending && ep.ending.start !== null && ep.ending.stop));
+    }
+
     /* ================================================================== */
     /* Стилі                                                               */
     /* ================================================================== */
@@ -272,8 +340,16 @@
                     if (a.reset) {
                         choice.release = 0;
                         choice.order = 0;
+                    } else if (a.wrong) {
+                        Lampa.Select.close();
+                        delMap(key);
+                        Lampa.Input.edit({ title: 'Пошук в AniLiberty', value: '', free: true, nosave: true }, function (v) {
+                            if (v) filter.onSearch(v); else self.start();
+                        });
+                        return;
                     } else if (a.stype === 'release') {
                         choice.release = b.index;
+                        if (key && releases[b.index]) setMap(key, releases[b.index].alias || releases[b.index].id);
                     } else if (a.stype === 'quality') {
                         choice.quality = b.index;
                         sset('aniliberty_quality', QUALITIES[b.index]);
@@ -306,13 +382,19 @@
 
         /* ---------- пошук ---------- */
 
+        var key = mapKey(object.movie);
+
         this.search = function () {
             if (object.aniliberty_alias) {
                 releases = [];
-                return this.loadRelease(object.aniliberty_alias);
+                return this.loadRelease(object.aniliberty_alias, true);
             }
 
             var m = object.movie || {};
+            // уже знаємо, який це реліз — відкриваємо одразу
+            var known = key && !object.search ? getMap()[key] : '';
+            if (known) { releases = []; return this.loadRelease(known, true); }
+
             if (object.search) return runQueries([object.search], m);
             tmdbTitles(net, m, function (titles) { runQueries(titles, m); });
         };
@@ -349,9 +431,8 @@
 
             function finish() {
                 if (!order.length) {
-                    return self.empty(failed && !okCount
-                        ? 'Сервер AniLiberty не відповідає.<br>Спробуйте пізніше або вкажіть інше дзеркало в налаштуваннях.'
-                        : 'В AniLiberty цей тайтл не знайдено.<br>Можливо, його ще не озвучили.');
+                    if (failed && !okCount) return self.empty('Сервер AniLiberty не відповідає.<br>Спробуйте пізніше або вкажіть інше дзеркало в налаштуваннях.');
+                    return self.empty('Цього тайтлу немає в AniLiberty — його не озвучували.<br>Можна пошукати в YummyAnime.', { yummy: true });
                 }
                 var ranked = order.map(function (r) { return { r: r, s: scoreRelease(r, refs, year) }; });
                 ranked.sort(function (a, b) { return b.s - a.s || (a.r.year || 0) - (b.r.year || 0); });
@@ -360,12 +441,14 @@
                 var good = ranked.filter(function (x) { return x.s >= 45; });
                 if (!good.length) {
                     return self.empty('Цього тайтлу немає в AniLiberty — його не озвучували.<br>' +
-                        'Спробуйте YummyAnime або інше джерело.');
+                        'Можна пошукати в YummyAnime.', { yummy: true });
                 }
 
                 releases = good.map(function (x) { return x.r; });
                 choice.release = 0;
-                self.loadRelease();
+                // ручний пошук або дуже точний збіг — запамʼятовуємо
+                if (key && (object.search || good[0].s >= 90)) setMap(key, releases[0].alias || releases[0].id);
+                self.loadRelease(null, true);
             }
         }
 
@@ -433,7 +516,8 @@
             return b;
         }
 
-        this.loadRelease = function (alias) {
+        // expand = підтягнути всю франшизу (усі сезони й фільми) у вкладку
+        this.loadRelease = function (alias, expand) {
             var target = alias || (releases[choice.release] && (releases[choice.release].alias || releases[choice.release].id));
             if (!target) return this.empty('Немає релізу для показу.');
 
@@ -449,8 +533,23 @@
                     return (x || 0) - (y || 0);
                 });
                 lastIndex = 0;
-                self.updateFilter();
-                self.draw();
+                updateSeen(r, episodes.length);
+
+                var finish = function () { self.updateFilter(); self.draw(); };
+                if (!expand) return finish();
+
+                net.get('/api/v1/anime/franchises/release/' + r.id, function (fr) {
+                    var f = Array.isArray(fr) ? fr[0] : fr;
+                    var list = (f && f.franchise_releases) || [];
+                    list = list.slice().sort(function (a, b) { return (a.sort_order || 0) - (b.sort_order || 0); })
+                        .map(function (x) { return x.release; }).filter(Boolean);
+                    if (list.length > 1) {
+                        releases = list;
+                        choice.release = 0;
+                        for (var i = 0; i < list.length; i++) if (list[i].id === r.id) choice.release = i;
+                    }
+                    finish();
+                }, finish);
             }, function () {
                 self.empty('Не вдалося завантажити реліз. Перевірте зʼєднання.');
             });
@@ -489,6 +588,7 @@
                 ]
             });
 
+            if (key) items.push({ title: 'Це не той тайтл', subtitle: 'Знайти правильний вручну', wrong: true });
             items.push({ title: 'Скинути', reset: true });
 
             filter.set('filter', items);
@@ -535,6 +635,7 @@
                 if (ep.name_english) info.push(ep.name_english);
                 var date = fmtDate(ep.published_at || ep.updated_at);
                 if (date) info.push(date);
+                if (hasSkip(ep) && sget('aniliberty_skip', 'on') !== 'off') info.push('⏭ пропуск опенінгу');
 
                 var item = $('<div class="alib-item selector' + (watched ? ' watched' : '') + '">' +
                     '<div class="alib-item__img"><img alt=""><div class="alib-item__num">' + esc(ep.ordinal) + '</div><div class="alib-item__watched">✓</div></div>' +
@@ -583,15 +684,19 @@
             this.activity.toggle();
         };
 
-        this.empty = function (msg) {
+        this.empty = function (msg, opt) {
+            opt = opt || {};
             scroll.clear();
-            var box = $('<div class="alib-empty">' + msg + '<br><div class="selector">🔎 Шукати вручну</div></div>');
-            box.find('.selector').on('hover:enter', function () {
+            var box = $('<div class="alib-empty">' + msg + '<br>' +
+                (opt.yummy && key ? '<div class="selector alib-yummy">🍣 Відкрити в YummyAnime</div> ' : '') +
+                '<div class="selector alib-manual">🔎 Шукати вручну</div></div>');
+            box.find('.alib-manual').on('hover:enter', function () {
                 Lampa.Input.edit({ title: 'Пошук в AniLiberty', value: object.search || '', free: true, nosave: true }, function (v) {
                     if (v) filter.onSearch(v);
                     else self.start();
                 });
             });
+            box.find('.alib-yummy').on('hover:enter', openYummy);
             scroll.append(box);
             last = box.find('.selector')[0];
             this.activity.loader(false);
@@ -599,6 +704,19 @@
         };
 
         /* ---------- дії ---------- */
+
+        // Повертаємось на картку і натискаємо кнопку плагіна YummyAnime
+        function openYummy() {
+            Lampa.Activity.backward();
+            var tries = 0;
+            (function check() {
+                var act = Lampa.Activity.active();
+                var btn = act && act.activity && act.activity.render && act.activity.render().find('.view--yummyanime');
+                if (btn && btn.length) return btn.first().trigger('hover:enter');
+                if (++tries < 10) return setTimeout(check, 200);
+                noty('Кнопку YummyAnime не знайдено — перевірте, що плагін YummyAnime встановлено');
+            })();
+        }
 
         this.play = function (index) {
             var q = QUALITIES[choice.quality];
@@ -613,9 +731,12 @@
                     poster: poster
                 };
                 try { p.timeline = Lampa.Timeline.view(hash); p.timeline.hash = hash; } catch (e) { }
+                var seg = epSegments(ep);
+                if (seg) p.segments = seg;
                 return p;
             });
 
+            trackRelease(release, episodes.length, host);
             Lampa.Player.play(playlist[index]);
             Lampa.Player.playlist(playlist);
         };
@@ -750,43 +871,177 @@
         });
     }
 
-    // Ліве меню: свіжі релізи → одразу екран серій
-    function openMenu() {
-        var net = new Net();
-        var ctrl = 'menu';
-        try { ctrl = Lampa.Controller.enabled().name; } catch (e) { }
-        Lampa.Loading.start(function () { net.clear(); Lampa.Loading.stop(); });
+    // Ліве меню: пошук, мої тайтли, розклад, нові релізи
+    var DAYS = ['', 'Понеділок', 'Вівторок', 'Середа', 'Четвер', "Пʼятниця", 'Субота', 'Неділя'];
 
-        net.get('/api/v1/anime/releases/latest?limit=40', function (d, host) {
-            Lampa.Loading.stop();
-            var list = listOf(d);
-            var items = [{ title: '🔎 Пошук…', search: true }].concat(list.map(function (r) {
-                return { title: relTitle(r), subtitle: relSub(r), release: r };
-            }));
-            Lampa.Select.show({
-                title: 'AniLiberty — нові серії',
-                items: items,
-                onBack: function () { Lampa.Controller.toggle(ctrl); },
-                onSelect: function (a) {
-                    if (a.search) {
-                        Lampa.Input.edit({ title: 'Пошук в AniLiberty', value: '', free: true, nosave: true }, function (v) {
-                            if (!v) return Lampa.Controller.toggle(ctrl);
-                            Lampa.Activity.push({ url: '', title: NAME, component: 'aniliberty', search: v, movie: { title: v, name: v }, page: 1 });
-                        });
-                    } else openRelease(a.release, host);
-                }
-            });
-        }, function () {
-            Lampa.Loading.stop();
-            noty('AniLiberty: сервер не відповідає.');
+    function menuController() {
+        try { return Lampa.Controller.enabled().name; } catch (e) { return 'menu'; }
+    }
+
+    function scheduleItem(it) {
+        var r = it.release || {};
+        var n = availableFromSchedule(it);
+        var sub = [];
+        if (n) sub.push('вийшло серій: ' + n);
+        if (it.next_release_episode_number && !it.full_season_is_released) sub.push('наступна: ' + it.next_release_episode_number);
+        if (it.full_season_is_released) sub.push('сезон завершено');
+        return { title: relTitle(r), subtitle: sub.join(' · '), release: r };
+    }
+
+    function showList(title, items, host, back) {
+        Lampa.Select.show({
+            title: title,
+            items: items.length ? items : [{ title: 'Тут поки порожньо', empty: true }],
+            onBack: back,
+            onSelect: function (a) {
+                if (a.release) openRelease(a.release, host);
+                else if (a.action) a.action();
+                else back();
+            }
         });
     }
 
+    function openMenu() {
+        var ctrl = menuController();
+        var net = new Net();
+        var backToRoot = function () { openMenuRoot(net, ctrl); };
+        openMenuRoot(net, ctrl, backToRoot);
+    }
+
+    function openMenuRoot(net, ctrl) {
+        var back = function () { Lampa.Controller.toggle(ctrl); };
+        var root = function () { openMenuRoot(net, ctrl); };
+        var newCount = 0, nw = sget('aniliberty_new', {});
+        for (var k in nw) if (nw.hasOwnProperty(k)) newCount++;
+        var trackedCount = Object.keys(getTracked()).length;
+
+        Lampa.Select.show({
+            title: NAME,
+            items: [
+                { title: '🔎 Пошук', id: 'search' },
+                { title: '⭐ Мої тайтли', subtitle: newCount ? ('🆕 нові серії в ' + newCount + ' тайтл.') : (trackedCount ? trackedCount + ' тайтл.' : 'зʼявляться після перегляду'), id: 'mine' },
+                { title: '📅 Сьогодні виходить', id: 'today' },
+                { title: '📆 Розклад на тиждень', id: 'week' },
+                { title: '🆕 Останні оновлення', id: 'latest' }
+            ],
+            onBack: back,
+            onSelect: function (a) {
+                if (a.id === 'search') {
+                    Lampa.Input.edit({ title: 'Пошук в AniLiberty', value: '', free: true, nosave: true }, function (v) {
+                        if (!v) return root();
+                        Lampa.Activity.push({ url: '', title: NAME, component: 'aniliberty', search: v, movie: { title: v, name: v }, page: 1 });
+                    });
+                } else if (a.id === 'mine') {
+                    loadWeek(net, function (week, host) {
+                        var fresh = computeNew(week || []);
+                        sset('aniliberty_new', fresh);
+                        updateMenuBadge(fresh);
+                        var t = getTracked();
+                        var ids = Object.keys(t).sort(function (x, y) {
+                            var nx = fresh[x] ? 1 : 0, ny = fresh[y] ? 1 : 0;
+                            return (ny - nx) || (t[y].ts - t[x].ts);
+                        });
+                        var items = ids.map(function (id) {
+                            var it = t[id];
+                            return {
+                                title: (fresh[id] ? '🆕 ' : '') + it.title,
+                                subtitle: fresh[id] ? ('+' + fresh[id] + ' нов. сер.') : ('переглянуто серій: ' + (it.seen || 0)),
+                                release: { id: it.id, alias: it.alias, name: { main: it.title }, year: it.year, poster: it.poster }
+                            };
+                        });
+                        if (items.length) items.push({ title: '🗑 Очистити список', action: function () {
+                            saveTracked({}); sset('aniliberty_new', {}); updateMenuBadge({}); noty('Список очищено'); root();
+                        } });
+                        showList('Мої тайтли', items, host, root);
+                    }, root);
+                } else if (a.id === 'today') {
+                    Lampa.Loading.start(function () { net.clear(); Lampa.Loading.stop(); });
+                    net.get('/api/v1/anime/schedule/now', function (d, host) {
+                        Lampa.Loading.stop();
+                        var list = (d && d.today) || [];
+                        showList('Сьогодні виходить', list.map(scheduleItem), host, root);
+                    }, function () { Lampa.Loading.stop(); noty('AniLiberty: сервер не відповідає.'); root(); });
+                } else if (a.id === 'week') {
+                    loadWeek(net, function (week, host) {
+                        var byDay = {};
+                        week.forEach(function (it) {
+                            var d = (it.release && it.release.publish_day && it.release.publish_day.value) || 0;
+                            (byDay[d] = byDay[d] || []).push(it);
+                        });
+                        var today = ((new Date()).getDay() + 6) % 7 + 1; // 1 = понеділок
+                        var days = [];
+                        for (var i = 0; i < 7; i++) {
+                            var d = ((today - 1 + i) % 7) + 1;
+                            if (!byDay[d]) continue;
+                            days.push({ title: DAYS[d] + (i === 0 ? ' (сьогодні)' : ''), subtitle: byDay[d].length + ' тайтл.', day: d });
+                        }
+                        var showDays = function () {
+                            Lampa.Select.show({
+                                title: 'Розклад на тиждень',
+                                items: days,
+                                onBack: root,
+                                onSelect: function (x) { showList(DAYS[x.day], byDay[x.day].map(scheduleItem), host, showDays); }
+                            });
+                        };
+                        showDays();
+                    }, root);
+                } else if (a.id === 'latest') {
+                    Lampa.Loading.start(function () { net.clear(); Lampa.Loading.stop(); });
+                    net.get('/api/v1/anime/releases/latest?limit=40', function (d, host) {
+                        Lampa.Loading.stop();
+                        showList('Останні оновлення', listOf(d).map(function (r) {
+                            return { title: relTitle(r), subtitle: relSub(r), release: r };
+                        }), host, root);
+                    }, function () { Lampa.Loading.stop(); noty('AniLiberty: сервер не відповідає.'); root(); });
+                }
+            }
+        });
+    }
+
+    function loadWeek(net, ok, fail) {
+        Lampa.Loading.start(function () { net.clear(); Lampa.Loading.stop(); });
+        net.get('/api/v1/anime/schedule/week', function (d, host) {
+            Lampa.Loading.stop();
+            ok(Array.isArray(d) ? d : listOf(d), host);
+        }, function () {
+            Lampa.Loading.stop();
+            noty('AniLiberty: сервер не відповідає.');
+            if (fail) fail();
+        });
+    }
+
+    var menuItem = null;
+
+    function updateMenuBadge(fresh) {
+        if (!menuItem) return;
+        var n = 0;
+        for (var k in fresh) if (fresh.hasOwnProperty(k)) n++;
+        menuItem.find('.menu__text').text(n ? NAME + ' • ' + n : NAME);
+    }
+
+    // Раз на запуск тихо перевіряємо, чи вийшли нові серії «моїх» тайтлів
+    function checkNewEpisodes() {
+        if (!Object.keys(getTracked()).length) return;
+        var net = new Net();
+        net.get('/api/v1/anime/schedule/week', function (d) {
+            var fresh = computeNew(Array.isArray(d) ? d : listOf(d));
+            sset('aniliberty_new', fresh);
+            updateMenuBadge(fresh);
+            var n = Object.keys(fresh).length;
+            var today = new Date().toDateString();
+            if (n && sget('aniliberty_new_noty', '') !== today && sget('aniliberty_notify', 'on') !== 'off') {
+                sset('aniliberty_new_noty', today);
+                noty('AniLiberty: нові серії в ' + n + ' тайтл. — дивіться «Мої тайтли»');
+            }
+        }, function () { });
+    }
+
     function addMenuItem() {
-        var item = $('<li class="menu__item selector" data-action="aniliberty">' +
+        menuItem = $('<li class="menu__item selector" data-action="aniliberty">' +
             '<div class="menu__ico">' + ICON + '</div><div class="menu__text">' + NAME + '</div></li>');
-        item.on('hover:enter', openMenu);
-        $('.menu .menu__list').eq(0).append(item);
+        menuItem.on('hover:enter', openMenu);
+        $('.menu .menu__list').eq(0).append(menuItem);
+        updateMenuBadge(sget('aniliberty_new', {}) || {});
     }
 
     function addSettings() {
@@ -796,6 +1051,16 @@
             component: 'aniliberty',
             param: { name: 'aniliberty_quality', type: 'select', values: { '1080': '1080p', '720': '720p', '480': '480p' }, 'default': '1080' },
             field: { name: 'Якість за замовчуванням', description: 'Можна змінити у фільтрі та в плеєрі' }
+        });
+        Lampa.SettingsApi.addParam({
+            component: 'aniliberty',
+            param: { name: 'aniliberty_skip', type: 'select', values: { on: 'Увімкнено', off: 'Вимкнено' }, 'default': 'on' },
+            field: { name: 'Пропуск опенінгу та ендінгу', description: 'Автоматично чи кнопкою — налаштовується в плеєрі Lampa (Сегменти)' }
+        });
+        Lampa.SettingsApi.addParam({
+            component: 'aniliberty',
+            param: { name: 'aniliberty_notify', type: 'select', values: { on: 'Так', off: 'Ні' }, 'default': 'on' },
+            field: { name: 'Сповіщати про нові серії', description: 'Раз на день, для тайтлів із «Моїх тайтлів»' }
         });
         Lampa.SettingsApi.addParam({
             component: 'aniliberty',
@@ -810,6 +1075,8 @@
         try { addSettings(); } catch (e) { console.log(NAME, e); }
         addCardButton();
         addMenuItem();
+        setTimeout(checkNewEpisodes, 5000);
+        window.aniliberty_debug = { checkNew: checkNewEpisodes, openMenu: openMenu, version: VERSION };
         try {
             if (Array.isArray(Lampa.Manifest.plugins)) {
                 Lampa.Manifest.plugins.push({ type: 'video', version: VERSION, name: NAME, description: 'AniLiberty напряму, до 1080p' });
