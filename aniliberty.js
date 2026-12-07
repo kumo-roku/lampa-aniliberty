@@ -1,5 +1,5 @@
 /*!
- * AniLiberty для Lampa v2.2
+ * AniLiberty для Lampa v2.3
  * Офіційне AniLiberty API v1, без BWA/Lampac/проксі.
  * Власний екран у стилі BWA: фільтри (сезон/реліз, якість, порядок),
  * картки серій з превʼю, тривалістю і прогресом перегляду.
@@ -11,7 +11,7 @@
     if (window.aniliberty_plugin_ready) return;
     window.aniliberty_plugin_ready = true;
 
-    var VERSION = '2.2.0';
+    var VERSION = '2.3.0';
     var NAME = 'AniLiberty';
     var MIRRORS = ['https://anilibria.top', 'https://aniliberty.top'];
 
@@ -356,13 +356,14 @@
                 var ranked = order.map(function (r) { return { r: r, s: scoreRelease(r, refs, year) }; });
                 ranked.sort(function (a, b) { return b.s - a.s || (a.r.year || 0) - (b.r.year || 0); });
 
-                // слабкі збіги ховаємо, якщо є хоч один нормальний
+                // показуємо лише справжні збіги; чужі тайтли не підсовуємо
                 var good = ranked.filter(function (x) { return x.s >= 45; });
-                var use = good.length ? good : ranked;
+                if (!good.length) {
+                    return self.empty('Цього тайтлу немає в AniLiberty — його не озвучували.<br>' +
+                        'Спробуйте YummyAnime або інше джерело.');
+                }
 
-                if (!good.length) noty('AniLiberty: точного збігу немає — перевірте реліз у фільтрі або шукайте вручну');
-
-                releases = use.map(function (x) { return x.r; });
+                releases = good.map(function (x) { return x.r; });
                 choice.release = 0;
                 self.loadRelease();
             }
