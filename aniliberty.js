@@ -1,5 +1,5 @@
 /*!
- * AniLiberty для Lampa v2.1
+ * AniLiberty для Lampa v2.2
  * Офіційне AniLiberty API v1, без BWA/Lampac/проксі.
  * Власний екран у стилі BWA: фільтри (сезон/реліз, якість, порядок),
  * картки серій з превʼю, тривалістю і прогресом перегляду.
@@ -11,7 +11,7 @@
     if (window.aniliberty_plugin_ready) return;
     window.aniliberty_plugin_ready = true;
 
-    var VERSION = '2.1.0';
+    var VERSION = '2.2.0';
     var NAME = 'AniLiberty';
     var MIRRORS = ['https://anilibria.top', 'https://aniliberty.top'];
 
@@ -317,6 +317,7 @@
             tmdbTitles(net, m, function (titles) { runQueries(titles, m); });
         };
 
+        // Шукає за кожною назвою, збирає всі результати й ранжує за схожістю назв
         function runQueries(queries, m) {
             var seen = {}, list = [];
             for (var i = 0; i < queries.length; i++) {
@@ -324,40 +325,111 @@
                 if (q && !seen[q.toLowerCase()]) { seen[q.toLowerCase()] = 1; list.push(q); }
             }
 
-            var idx = 0, failed = false;
+            // Назви для порівняння: усе з TMDB + те, що бачить користувач (укр)
+            var refs = list.concat([m.name, m.title, m.original_name, m.original_title]);
+            var year = parseInt(((m.first_air_date || m.release_date || '') + '').slice(0, 4), 10) || 0;
+
+            var found = {}, order = [], idx = 0, failed = false, okCount = 0;
+            var maxQueries = Math.min(list.length, 6);
+
             (function next() {
-                if (idx >= list.length) {
-                    return self.empty(failed
-                        ? 'Сервер AniLiberty не відповідає.<br>Спробуйте пізніше або вкажіть інше дзеркало в налаштуваннях.'
-                        : 'В AniLiberty цей тайтл не знайдено.<br>Спробуйте пошук за іншою назвою (англійською чи російською).');
-                }
+                if (idx >= maxQueries) return finish();
                 net.get('/api/v1/app/search/releases?query=' + encodeURIComponent(list[idx++]), function (d, h) {
-                    host = h;
+                    host = h; okCount++;
                     var res = listOf(d);
-                    if (!res.length) return next();
-                    releases = sortReleases(res, m);
-                    choice.release = 0;
-                    self.loadRelease();
+                    for (var k = 0; k < res.length; k++) {
+                        var r = res[k];
+                        if (r && r.id !== undefined && !found[r.id]) { found[r.id] = r; order.push(r); }
+                    }
+                    // точний збіг уже є — далі можна не шукати
+                    if (bestScore(order, refs, year) >= 100) return finish();
+                    next();
                 }, function () { failed = true; next(); });
             })();
+
+            function finish() {
+                if (!order.length) {
+                    return self.empty(failed && !okCount
+                        ? 'Сервер AniLiberty не відповідає.<br>Спробуйте пізніше або вкажіть інше дзеркало в налаштуваннях.'
+                        : 'В AniLiberty цей тайтл не знайдено.<br>Можливо, його ще не озвучили.');
+                }
+                var ranked = order.map(function (r) { return { r: r, s: scoreRelease(r, refs, year) }; });
+                ranked.sort(function (a, b) { return b.s - a.s || (a.r.year || 0) - (b.r.year || 0); });
+
+                // слабкі збіги ховаємо, якщо є хоч один нормальний
+                var good = ranked.filter(function (x) { return x.s >= 45; });
+                var use = good.length ? good : ranked;
+
+                if (!good.length) noty('AniLiberty: точного збігу немає — перевірте реліз у фільтрі або шукайте вручну');
+
+                releases = use.map(function (x) { return x.r; });
+                choice.release = 0;
+                self.loadRelease();
+            }
         }
 
-        // Схожі за роком — вище, далі за роком виходу (сезони по порядку)
-        function sortReleases(list, movie) {
-            var year = parseInt(((movie.first_air_date || movie.release_date || '') + '').slice(0, 4), 10);
-            var copy = list.slice();
-            if (year) {
-                copy.sort(function (a, b) {
-                    var da = Math.abs((a.year || 0) - year), db = Math.abs((b.year || 0) - year);
-                    if (da !== db) return da - db;
-                    return (a.year || 0) - (b.year || 0);
-                });
-                // після найкращого збігу решту показуємо хронологічно
-                var head = copy.shift();
-                copy.sort(function (a, b) { return (a.year || 0) - (b.year || 0); });
-                copy.unshift(head);
+        /* ---------- схожість назв ---------- */
+
+        function norm(s) {
+            return (s || '').toString().toLowerCase()
+                .replace(/ё/g, 'е').replace(/[ії]/g, 'и').replace(/є/g, 'е').replace(/ґ/g, 'г')
+                .replace(/[^a-zа-я0-9\u3040-\u30ff\u4e00-\u9fff]+/g, ' ')
+                .replace(/\s+/g, ' ').trim();
+        }
+
+        function words(s) {
+            return norm(s).split(' ').filter(function (w) { return w.length > 1 && !/^(the|of|no|wa|ga|to|na|a|and|и|в|на)$/.test(w); });
+        }
+
+        function similarity(a, b) {
+            var na = norm(a), nb = norm(b);
+            if (!na || !nb) return 0;
+            if (na === nb) return 100;
+            var ca = na.replace(/ /g, ''), cb = nb.replace(/ /g, '');
+            if (ca === cb) return 98;
+            // один містить інший (сезони: «Назва 2», «Назва: Продовження»)
+            if (ca.length > 3 && cb.length > 3 && (ca.indexOf(cb) === 0 || cb.indexOf(ca) === 0)) return 85;
+            if (ca.length > 5 && cb.length > 5 && (ca.indexOf(cb) > -1 || cb.indexOf(ca) > -1)) return 75;
+            var wa = words(a), wb = words(b);
+            if (!wa.length || !wb.length) return 0;
+            var common = 0;
+            for (var i = 0; i < wa.length; i++) {
+                for (var j = 0; j < wb.length; j++) {
+                    // збіг слова або спільна основа (монолог/монологи, травниці/травника)
+                    if (wa[i] === wb[j] || (wa[i].length > 4 && wb[j].length > 4 && wa[i].slice(0, 5) === wb[j].slice(0, 5))) { common++; break; }
+                }
             }
-            return copy;
+            return Math.round(70 * common / Math.max(wa.length, wb.length));
+        }
+
+        function releaseNames(r) {
+            var n = r.name || {};
+            var list = [n.main, n.english];
+            var alt = n.alternative;
+            if (alt) list = list.concat(Array.isArray(alt) ? alt : String(alt).split(/[;,\n]|\s\/\s/));
+            return list.filter(Boolean);
+        }
+
+        function scoreRelease(r, refs, year) {
+            var names = releaseNames(r), best = 0;
+            for (var i = 0; i < names.length; i++) {
+                for (var j = 0; j < refs.length; j++) {
+                    if (!refs[j]) continue;
+                    var s = similarity(names[i], refs[j]);
+                    if (s > best) best = s;
+                }
+            }
+            if (year && r.year) {
+                var dy = Math.abs(r.year - year);
+                if (dy === 0) best += 10; else if (dy === 1) best += 4; else if (dy > 3) best -= 5;
+            }
+            return best;
+        }
+
+        function bestScore(list, refs, year) {
+            var b = 0;
+            for (var i = 0; i < list.length; i++) b = Math.max(b, scoreRelease(list[i], refs, year));
+            return b;
         }
 
         this.loadRelease = function (alias) {
