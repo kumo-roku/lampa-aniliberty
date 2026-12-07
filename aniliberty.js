@@ -11,7 +11,7 @@
     if (window.aniliberty_plugin_ready) return;
     window.aniliberty_plugin_ready = true;
 
-    var VERSION = '3.0.0';
+    var VERSION = '3.1.0';
     var NAME = 'AniLiberty';
     var MIRRORS = ['https://anilibria.top', 'https://aniliberty.top'];
 
@@ -336,6 +336,13 @@
             };
             filter.onBack = function () { self.start(); };
             filter.onSelect = function (type, a, b) {
+                if (type === 'sort') {
+                    Lampa.Select.close();
+                    if (a.index === choice.release) return self.start();
+                    choice.release = a.index;
+                    if (key && releases[a.index]) setMap(key, releases[a.index].alias || releases[a.index].id);
+                    return self.loadRelease();
+                }
                 if (type === 'filter') {
                     if (a.reset) {
                         choice.release = 0;
@@ -363,7 +370,8 @@
                 }
             };
 
-            try { filter.render().find('.filter--sort').remove(); } catch (e) { }
+            // кнопку «Сортування» перетворюємо на «Сезон»
+            try { filter.render().find('.filter--sort span').text('Сезон'); } catch (e) { }
 
             scroll.body().addClass('torrent-list');
             files.appendFiles(scroll.render());
@@ -555,20 +563,28 @@
             });
         };
 
+        // Коротка назва для кнопки: «ТВ 2023», «Фільм 2024»…
+        function seasonLabel(r, i) {
+            if (!r) return '';
+            var t = (r.type && r.type.description) || '';
+            return (i + 1) + '. ' + [t, r.year].filter(Boolean).join(' ');
+        }
+
         /* ---------- фільтри-вкладки ---------- */
 
         this.updateFilter = function () {
             var items = [];
 
+            // сезони — окрема кнопка «Сезон» поруч із «Фільтр»
+            var sortBtn = filter.render().find('.filter--sort');
             if (releases.length > 1) {
-                items.push({
-                    title: 'Сезон / реліз',
-                    subtitle: relTitle(releases[choice.release]),
-                    stype: 'release',
-                    items: releases.map(function (r, i) {
-                        return { title: relTitle(r), subtitle: relSub(r), selected: i === choice.release, index: i };
-                    })
-                });
+                filter.set('sort', releases.map(function (r, i) {
+                    return { title: relTitle(r), subtitle: relSub(r), selected: i === choice.release, index: i };
+                }));
+                filter.chosen('sort', [seasonLabel(releases[choice.release], choice.release)]);
+                sortBtn.removeClass('hide').show();
+            } else {
+                sortBtn.addClass('hide').hide();
             }
 
             items.push({
@@ -593,9 +609,7 @@
 
             filter.set('filter', items);
 
-            var chosen = [];
-            if (releases.length > 1) chosen.push(relTitle(releases[choice.release]));
-            chosen.push(QUALITIES[choice.quality] + 'p');
+            var chosen = [QUALITIES[choice.quality] + 'p'];
             filter.chosen('filter', chosen);
         };
 
@@ -707,14 +721,28 @@
 
         // Повертаємось на картку і натискаємо кнопку плагіна YummyAnime
         function openYummy() {
+            var mine = self.activity;
             Lampa.Activity.backward();
             var tries = 0;
             (function check() {
                 var act = Lampa.Activity.active();
-                var btn = act && act.activity && act.activity.render && act.activity.render().find('.view--yummyanime');
-                if (btn && btn.length) return btn.first().trigger('hover:enter');
-                if (++tries < 10) return setTimeout(check, 200);
-                noty('Кнопку YummyAnime не знайдено — перевірте, що плагін YummyAnime встановлено');
+                var ready = act && act.activity && act.activity !== mine && act.activity.render;
+                if (ready) {
+                    var root = act.activity.render();
+                    // «Дивитись» від YummyAnime, інакше — сторінка тайтлу YummyAnime
+                    var btn = root.find('.view--yummyanime-watch');
+                    if (!btn.length) btn = root.find('.view--yummyanime');
+                    if (btn.length) {
+                        btn = btn.first();
+                        setTimeout(function () {
+                            try { Lampa.Controller.toggle('full_start'); } catch (e) { }
+                            btn.trigger('hover:enter');
+                        }, 250);
+                        return;
+                    }
+                }
+                if (++tries < 25) return setTimeout(check, 200);
+                noty('Кнопку YummyAnime не знайдено на картці — перевірте, що плагін YummyAnime встановлено');
             })();
         }
 
