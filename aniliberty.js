@@ -1,5 +1,5 @@
 /*!
- * AniLiberty для Lampa v2
+ * AniLiberty для Lampa v2.1
  * Офіційне AniLiberty API v1, без BWA/Lampac/проксі.
  * Власний екран у стилі BWA: фільтри (сезон/реліз, якість, порядок),
  * картки серій з превʼю, тривалістю і прогресом перегляду.
@@ -11,7 +11,7 @@
     if (window.aniliberty_plugin_ready) return;
     window.aniliberty_plugin_ready = true;
 
-    var VERSION = '2.0.0';
+    var VERSION = '2.1.0';
     var NAME = 'AniLiberty';
     var MIRRORS = ['https://anilibria.top', 'https://aniliberty.top'];
 
@@ -140,7 +140,60 @@
             })();
         };
 
+        this.raw = raw;
         this.clear = function () { try { req.clear(); } catch (e) { } };
+    }
+
+    /* ---------- назви з TMDB (бо Lampa може бути українською) ---------- */
+
+    // Повертає масив назв: en, ru, ромадзі/альтернативні, оригінал
+    function tmdbTitles(net, movie, cb) {
+        var fallback = [movie.original_name, movie.original_title, movie.name, movie.title];
+        var id = parseInt(movie.id, 10);
+        if (!id || !Lampa.TMDB || typeof Lampa.TMDB.api !== 'function') return cb(fallback);
+
+        var type = (movie.name || movie.first_air_date || movie.number_of_seasons) ? 'tv' : 'movie';
+        var key = '';
+        try { key = Lampa.TMDB.key(); } catch (e) { }
+        var url = Lampa.TMDB.api(type + '/' + id + '?api_key=' + key +
+            '&append_to_response=translations,alternative_titles&language=en');
+
+        var finished = false;
+        var timer = setTimeout(function () { if (!finished) { finished = true; cb(fallback); } }, 8000);
+
+        net.raw(url, function (d) {
+            if (finished) return;
+            finished = true; clearTimeout(timer);
+
+            var byLang = {};
+            var tr = (d.translations && d.translations.translations) || [];
+            for (var i = 0; i < tr.length; i++) {
+                var t = tr[i], data = t.data || {};
+                var n = data.name || data.title;
+                if (n && !byLang[t.iso_639_1]) byLang[t.iso_639_1] = n;
+            }
+
+            var alts = [];
+            var at = (d.alternative_titles && (d.alternative_titles.results || d.alternative_titles.titles)) || [];
+            for (var j = 0; j < at.length; j++) {
+                var a = at[j];
+                // ромадзі та англійські варіанти — найкраще збігаються з AniLiberty
+                if (/^(JP|US|GB)$/.test(a.iso_3166_1 || '') && /^[\x20-\x7E]+$/.test(a.title || '')) alts.push(a.title);
+            }
+
+            cb([
+                d.name || d.title,            // англійська (language=en)
+                byLang.en,
+                byLang.ru,
+                alts[0], alts[1], alts[2],
+                d.original_name || d.original_title,
+                movie.original_name, movie.original_title
+            ]);
+        }, function () {
+            if (finished) return;
+            finished = true; clearTimeout(timer);
+            cb(fallback);
+        });
     }
 
     function listOf(d) { return Array.isArray(d) ? d : (d && d.data) || []; }
@@ -260,9 +313,11 @@
             }
 
             var m = object.movie || {};
-            var queries = object.search ? [object.search]
-                : [m.original_name, m.original_title, m.name, m.title];
+            if (object.search) return runQueries([object.search], m);
+            tmdbTitles(net, m, function (titles) { runQueries(titles, m); });
+        };
 
+        function runQueries(queries, m) {
             var seen = {}, list = [];
             for (var i = 0; i < queries.length; i++) {
                 var q = (queries[i] || '').replace(/\s+/g, ' ').trim();
@@ -285,7 +340,7 @@
                     self.loadRelease();
                 }, function () { failed = true; next(); });
             })();
-        };
+        }
 
         // Схожі за роком — вище, далі за роком виходу (сезони по порядку)
         function sortReleases(list, movie) {
